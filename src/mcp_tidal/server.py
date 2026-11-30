@@ -1,507 +1,350 @@
-"""MCP server implementation for TIDAL API using FastMCP."""
+"""MCP server for the TIDAL music API (FastMCP)."""
+
+from __future__ import annotations
 
 import logging
+import os
+from collections.abc import Callable
+from functools import partial
+from typing import Annotated, Any, Literal
 
+import anyio
 from fastmcp import FastMCP
+from fastmcp.exceptions import ToolError
+from mcp.types import ToolAnnotations
+from pydantic import Field
 
-from .client import TidalClient, TidalAPIError, TidalAuthenticationError
+from .client import TidalAPIError, TidalAuthenticationError, TidalClient, TidalNotFoundError
 
-# Configure logging
-logging.basicConfig(level=logging.INFO)
+logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
 logger = logging.getLogger("mcp-tidal")
 
-# Initialize FastMCP server
+# Maximum size of a tool response, in characters.
+CHARACTER_LIMIT = int(os.getenv("MCP_CHARACTER_LIMIT", "25000"))
+
 mcp = FastMCP("TIDAL Music")
 
-# Global client instance
 _client: TidalClient | None = None
 
 
 def get_client() -> TidalClient:
-    """Get or create TIDAL client instance."""
     global _client
     if _client is None:
         _client = TidalClient()
     return _client
 
 
-@mcp.tool()
-def tidal_login() -> str:
-    """Authenticate with TIDAL through browser login flow.
-    
-    This will open a browser window for you to log in to your TIDAL account.
-    
-    Returns:
-        Authentication status message
-    """
+# -- annotations --------------------------------------------------------------
+
+READ = ToolAnnotations(readOnlyHint=True, idempotentHint=True, openWorldHint=True)
+WRITE = ToolAnnotations(
+    readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=True
+)
+DESTRUCTIVE = ToolAnnotations(
+    readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=True
+)
+
+# -- input types --------------------------------------------------------------
+
+TidalId = Annotated[str, Field(min_length=1, max_length=64, pattern=r"^[A-Za-z0-9-]+$")]
+TrackIds = Annotated[
+    list[Annotated[str, Field(min_length=1, max_length=32, pattern=r"^\d+$")]],
+    Field(min_length=1, max_length=500, description="Numeric TIDAL track IDs"),
+]
+
+
+# -- helpers ------------------------------------------------------------------
+
+
+async def _call(fn: Callable[..., Any], *args: Any) -> Any:
+    """Run a blocking tidalapi call in a worker thread and map errors to ToolError."""
     try:
-        client = get_client()
-        result = client.login()
-        
-        if result.get("status") == "success":
-            return f"✅ {result['message']}\nUser ID: {result.get('user_id')}"
-        else:
-            return f"❌ {result['message']}"
-    except Exception as e:
-        logger.exception("Error during login")
-        return f"❌ Error: {str(e)}"
+        return await anyio.to_thread.run_sync(partial(fn, *args))
+    except TidalAuthenticationError as exc:
+        raise ToolError(str(exc)) from exc
+    except TidalNotFoundError as exc:
+        raise ToolError(f"{exc}. Check the ID (use search_music to find valid IDs).") from exc
+    except TidalAPIError as exc:
+        raise ToolError(str(exc)) from exc
+    except Exception as exc:
+        logger.exception("TIDAL call %s failed", getattr(fn, "__name__", fn))
+        raise ToolError(f"TIDAL request failed: {type(exc).__name__}: {exc}") from exc
 
 
-@mcp.tool()
-def check_auth() -> str:
-    """Check current TIDAL authentication status.
-    
-    Returns:
-        Authentication status and user information
+def _duration(seconds: int) -> str:
+    return f"{seconds // 60}:{seconds % 60:02d}"
+
+
+def _truncate(blocks: list[str], header: str) -> str:
+    """Join blocks under CHARACTER_LIMIT, appending a truncation notice if needed."""
+    out = [header]
+    size = len(header)
+    for i, block in enumerate(blocks):
+        if size + len(block) + 1 > CHARACTER_LIMIT:
+            out.append(
+                f"\n[Truncated: showing {i} of {len(blocks)} items. "
+                "Use a smaller 'limit' or a more specific query.]"
+            )
+            break
+        out.append(block)
+        size += len(block) + 1
+    return "\n".join(out)
+
+
+def _track_line(i: int, t: dict[str, Any]) -> str:
+    return (
+        f"{i}. {t['title']} - {t['artist']} ({_duration(t['duration'])})\n"
+        f"   Album: {t['album']}\n   URL: {t['url']}\n   ID: {t['id']}"
+    )
+
+
+def _track_list(tracks: list[dict[str, Any]], header: str, empty: str) -> str:
+    if not tracks:
+        return empty
+    return _truncate([_track_line(i, t) for i, t in enumerate(tracks, 1)], header)
+
+
+# -- authentication -----------------------------------------------------------
+
+
+@mcp.tool(
+    annotations=ToolAnnotations(
+        readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=True
+    )
+)
+async def tidal_login() -> str:
+    """Start TIDAL login (OAuth device flow). Returns immediately with a URL.
+
+    The user must open the returned URL and approve access. The server polls TIDAL
+    in the background; call check_auth afterwards to confirm. Calling this again
+    while a login is pending returns the same URL.
     """
-    try:
-        client = get_client()
-        result = client.check_auth()
-        
-        if result.get("authenticated"):
-            user = result.get("user", {})
-            return f"✅ Authenticated with TIDAL\nUser ID: {user.get('id')}\nUsername: {user.get('username')}"
-        else:
-            return f"❌ Not authenticated: {result.get('message')}"
-    except Exception as e:
-        logger.exception("Error checking auth")
-        return f"❌ Error: {str(e)}"
+    result = await _call(get_client().start_login)
+    if result["status"] == "authenticated":
+        return f"Already authenticated with TIDAL (user ID {result['user_id']})."
+    return (
+        "TIDAL login started. Ask the user to open this URL and approve access:\n"
+        f"{result['verification_uri_complete']}\n"
+        f"Code: {result['user_code']} (expires in {result['expires_in']}s)\n"
+        "Then call check_auth to confirm."
+    )
 
 
-@mcp.tool()
-def search_music(query: str, limit: int = 10) -> str:
-    """Search for music content on TIDAL.
-
-    Args:
-        query: Search query string
-        limit: Maximum results per type (default: 10)
-
-    Returns:
-        Formatted search results with IDs and URLs
-    """
-    try:
-        client = get_client()
-        results = client.search(query, limit=limit, search_type="all")
-        
-        output = [f"🔍 Search results for: {query}\n"]
-        
-        if results.get("tracks"):
-            output.append(f"\n📻 TRACKS ({len(results['tracks'])}):")
-            for track in results["tracks"][:10]:
-                duration_min = track["duration"] // 60
-                duration_sec = track["duration"] % 60
-                output.append(
-                    f"🎵 {track['title']}\n"
-                    f"   Artist: {track['artist']}\n"
-                    f"   Album: {track['album']}\n"
-                    f"   Duration: {duration_min}:{duration_sec:02d}\n"
-                    f"   URL: {track['url']}\n"
-                    f"   ID: {track['id']}"
-                )
-        
-        if results.get("albums"):
-            output.append(f"\n\n💿 ALBUMS ({len(results['albums'])}):")
-            for album in results["albums"][:10]:
-                output.append(
-                    f"💿 {album['title']}\n"
-                    f"   Artist: {album['artist']}\n"
-                    f"   Tracks: {album.get('num_tracks', 0)}\n"
-                    f"   URL: {album['url']}\n"
-                    f"   ID: {album['id']}"
-                )
-        
-        if results.get("artists"):
-            output.append(f"\n\n🎤 ARTISTS ({len(results['artists'])}):")
-            for artist in results["artists"][:10]:
-                output.append(
-                    f"🎤 {artist['name']}\n"
-                    f"   URL: {artist['url']}\n"
-                    f"   ID: {artist['id']}"
-                )
-        
-        if results.get("playlists"):
-            output.append(f"\n\n📋 PLAYLISTS ({len(results['playlists'])}):")
-            for playlist in results["playlists"][:10]:
-                output.append(
-                    f"📋 {playlist['title']}\n"
-                    f"   Tracks: {playlist.get('num_tracks', 0)}\n"
-                    f"   URL: {playlist['url']}\n"
-                    f"   ID: {playlist['id']}"
-                )
-        
-        if not any([results.get("tracks"), results.get("albums"), results.get("artists"), results.get("playlists")]):
-            output.append("No results found.")
-        
-        return "\n".join(output)
-    except TidalAuthenticationError:
-        return "❌ Not authenticated. Please use tidal_login() first."
-    except Exception as e:
-        logger.exception("Error searching music")
-        return f"❌ Error: {str(e)}"
-
-
-@mcp.tool()
-def get_track(track_id: str) -> str:
-    """Get detailed information about a specific track.
-
-    Args:
-        track_id: TIDAL track ID
-
-    Returns:
-        Formatted track information with URL
-    """
-    try:
-        client = get_client()
-        track = client.get_track(track_id)
-        
-        duration_min = track["duration"] // 60
-        duration_sec = track["duration"] % 60
-        
+@mcp.tool(annotations=READ)
+async def check_auth() -> str:
+    """Check TIDAL authentication status, including a pending tidal_login."""
+    result = await _call(get_client().check_auth)
+    if result["authenticated"]:
         return (
-            f"🎵 {track['title']}\n"
-            f"   Artist: {track['artist']}\n"
-            f"   Album: {track['album']}\n"
-            f"   Duration: {duration_min}:{duration_sec:02d}\n"
-            f"   Track #: {track.get('track_number', 'N/A')}\n"
-            f"   Explicit: {'Yes' if track.get('explicit') else 'No'}\n"
-            f"   URL: {track['url']}\n"
-            f"   ID: {track['id']}"
+            f"Authenticated with TIDAL.\nUser ID: {result['user_id']}\n"
+            f"Username: {result.get('username') or 'N/A'}"
         )
-    except TidalAuthenticationError:
-        return "❌ Not authenticated. Please use tidal_login() first."
-    except Exception as e:
-        logger.exception("Error getting track")
-        return f"❌ Error: {str(e)}"
-
-
-@mcp.tool()
-def get_album(album_id: str) -> str:
-    """Get detailed information about a specific album.
-
-    Args:
-        album_id: TIDAL album ID
-
-    Returns:
-        Formatted album information with URL
-    """
-    try:
-        client = get_client()
-        album = client.get_album(album_id)
-        
+    if result.get("status") == "pending":
         return (
-            f"💿 {album['title']}\n"
-            f"   Artist: {album['artist']}\n"
-            f"   Tracks: {album.get('num_tracks', 0)}\n"
-            f"   Release: {album.get('release_date', 'N/A')}\n"
-            f"   URL: {album['url']}\n"
-            f"   ID: {album['id']}"
+            "Login pending: waiting for the user to approve at "
+            f"{result['verification_uri_complete']} (code {result['user_code']}, "
+            f"expires in {result['expires_in']}s)."
         )
-    except TidalAuthenticationError:
-        return "❌ Not authenticated. Please use tidal_login() first."
-    except Exception as e:
-        logger.exception("Error getting album")
-        return f"❌ Error: {str(e)}"
+    return f"Not authenticated: {result['message']} Call tidal_login to start a login."
 
 
-@mcp.tool()
-def get_artist(artist_id: str) -> str:
-    """Get detailed information about a specific artist.
-
-    Args:
-        artist_id: TIDAL artist ID
-
-    Returns:
-        Formatted artist information with URL
-    """
-    try:
-        client = get_client()
-        artist = client.get_artist(artist_id)
-        
-        return (
-            f"🎤 {artist['name']}\n"
-            f"   URL: {artist['url']}\n"
-            f"   ID: {artist['id']}"
-        )
-    except TidalAuthenticationError:
-        return "❌ Not authenticated. Please use tidal_login() first."
-    except Exception as e:
-        logger.exception("Error getting artist")
-        return f"❌ Error: {str(e)}"
+# -- catalog ------------------------------------------------------------------
 
 
-@mcp.tool()
-def get_user_playlists() -> str:
-    """Get the current user's playlists.
-    
-    Returns:
-        List of user's playlists with URLs
-    """
-    try:
-        client = get_client()
-        playlists = client.get_user_playlists()
-        
-        if not playlists:
-            return "📋 You don't have any playlists yet."
-        
-        output = [f"📋 Your playlists ({len(playlists)}):\n"]
-        for playlist in playlists:
-            output.append(
-                f"📋 {playlist['title']}\n"
-                f"   Description: {playlist.get('description', 'No description')}\n"
-                f"   Tracks: {playlist.get('track_count', 0)}\n"
-                f"   Last updated: {playlist.get('last_updated', 'N/A')}\n"
-                f"   URL: {playlist['url']}\n"
-                f"   ID: {playlist['id']}\n"
-            )
-        
-        return "\n".join(output)
-    except TidalAuthenticationError:
-        return "❌ Not authenticated. Please use tidal_login() first."
-    except Exception as e:
-        logger.exception("Error getting playlists")
-        return f"❌ Error: {str(e)}"
-
-
-@mcp.tool()
-def get_playlist_tracks(playlist_id: str, limit: int = 100) -> str:
-    """Get all tracks from a specific playlist.
-
-    Args:
-        playlist_id: TIDAL playlist ID
-        limit: Maximum number of tracks (default: 100)
-
-    Returns:
-        List of tracks from the playlist with URLs
-    """
-    try:
-        client = get_client()
-        tracks = client.get_playlist_tracks(playlist_id, limit)
-        
-        if not tracks:
-            return f"📋 Playlist {playlist_id} is empty."
-        
-        output = [f"📋 Playlist tracks ({len(tracks)}):\n"]
-        for i, track in enumerate(tracks, 1):
-            duration_min = track["duration"] // 60
-            duration_sec = track["duration"] % 60
-            output.append(
-                f"{i}. {track['title']} - {track['artist']} ({duration_min}:{duration_sec:02d})\n"
-                f"   Album: {track['album']}\n"
-                f"   URL: {track['url']}\n"
-                f"   ID: {track['id']}\n"
-            )
-        
-        return "\n".join(output)
-    except TidalAuthenticationError:
-        return "❌ Not authenticated. Please use tidal_login() first."
-    except Exception as e:
-        logger.exception("Error getting playlist tracks")
-        return f"❌ Error: {str(e)}"
-
-
-@mcp.tool()
-def get_favorite_tracks(limit: int = 20) -> str:
-    """Get the current user's favorite tracks.
-
-    Args:
-        limit: Maximum tracks to return (default: 20)
-
-    Returns:
-        User's favorite tracks with URLs
-    """
-    try:
-        client = get_client()
-        tracks = client.get_favorite_tracks(limit)
-        
-        if not tracks:
-            return "⭐ You don't have any favorite tracks yet."
-        
-        output = [f"⭐ Your favorite tracks ({len(tracks)}):\n"]
-        for i, track in enumerate(tracks, 1):
-            duration_min = track["duration"] // 60
-            duration_sec = track["duration"] % 60
-            output.append(
-                f"{i}. {track['title']} - {track['artist']} ({duration_min}:{duration_sec:02d})\n"
-                f"   Album: {track['album']}\n"
-                f"   URL: {track['url']}\n"
-                f"   ID: {track['id']}\n"
-            )
-        
-        return "\n".join(output)
-    except TidalAuthenticationError:
-        return "❌ Not authenticated. Please use tidal_login() first."
-    except Exception as e:
-        logger.exception("Error getting favorite tracks")
-        return f"❌ Error: {str(e)}"
-
-
-@mcp.tool()
-def get_track_recommendations(track_id: str, limit: int = 20) -> str:
-    """Get recommended tracks based on a specific track.
-
-    Args:
-        track_id: TIDAL track ID to base recommendations on
-        limit: Maximum recommendations (default: 20)
-
-    Returns:
-        List of recommended tracks with URLs
-    """
-    try:
-        client = get_client()
-        tracks = client.get_track_recommendations(track_id, limit)
-        
-        if not tracks:
-            return f"🎧 No recommendations found for track {track_id}."
-        
-        output = [f"🎧 Recommendations based on track {track_id} ({len(tracks)}):\n"]
-        for i, track in enumerate(tracks, 1):
-            duration_min = track["duration"] // 60
-            duration_sec = track["duration"] % 60
-            output.append(
-                f"{i}. {track['title']} - {track['artist']} ({duration_min}:{duration_sec:02d})\n"
-                f"   Album: {track['album']}\n"
-                f"   URL: {track['url']}\n"
-                f"   ID: {track['id']}\n"
-            )
-        
-        return "\n".join(output)
-    except TidalAuthenticationError:
-        return "❌ Not authenticated. Please use tidal_login() first."
-    except Exception as e:
-        logger.exception("Error getting recommendations")
-        return f"❌ Error: {str(e)}"
-
-
-@mcp.tool()
-def create_playlist(
-    title: str,
-    description: str = "",
-    track_ids: list[str] | None = None,
+@mcp.tool(annotations=READ)
+async def search_music(
+    query: Annotated[str, Field(min_length=1, max_length=200, description="Search text")],
+    limit: Annotated[int, Field(ge=1, le=50, description="Max results per type")] = 10,
+    search_type: Annotated[
+        Literal["all", "tracks", "albums", "artists", "playlists"],
+        Field(description="Restrict results to one type"),
+    ] = "all",
 ) -> str:
-    """Create a new playlist in the user's account.
-
-    Args:
-        title: Playlist title
-        description: Playlist description (optional)
-        track_ids: List of track IDs to add (optional)
-
-    Returns:
-        Created playlist information with URL
-    """
-    try:
-        client = get_client()
-        playlist = client.create_playlist(title, description, track_ids or [])
-        
-        return (
-            f"✅ Playlist created successfully!\n"
-            f"📋 {playlist['title']}\n"
-            f"   Description: {playlist.get('description', 'No description')}\n"
-            f"   Tracks: {playlist.get('track_count', 0)}\n"
-            f"   URL: {playlist['url']}\n"
-            f"   ID: {playlist['id']}"
+    """Search the TIDAL catalog for tracks, albums, artists and playlists."""
+    r = await _call(get_client().search, query, limit, search_type)
+    blocks: list[str] = []
+    for t in r["tracks"]:
+        blocks.append(
+            f"[track] {t['title']} - {t['artist']} ({_duration(t['duration'])})\n"
+            f"   Album: {t['album']}\n   URL: {t['url']}\n   ID: {t['id']}"
         )
-    except TidalAuthenticationError:
-        return "❌ Not authenticated. Please use tidal_login() first."
-    except Exception as e:
-        logger.exception("Error creating playlist")
-        return f"❌ Error: {str(e)}"
+    for a in r["albums"]:
+        blocks.append(
+            f"[album] {a['title']} - {a['artist']} ({a['num_tracks']} tracks)\n"
+            f"   URL: {a['url']}\n   ID: {a['id']}"
+        )
+    for a in r["artists"]:
+        blocks.append(f"[artist] {a['name']}\n   URL: {a['url']}\n   ID: {a['id']}")
+    for p in r["playlists"]:
+        blocks.append(
+            f"[playlist] {p['title']} ({p['num_tracks']} tracks)\n"
+            f"   URL: {p['url']}\n   ID: {p['id']}"
+        )
+    if not blocks:
+        return f"No results for '{query}'."
+    return _truncate(blocks, f"Search results for '{query}' ({len(blocks)}):")
 
 
-@mcp.tool()
-def add_tracks_to_playlist(playlist_id: str, track_ids: list[str]) -> str:
-    """Add tracks to an existing playlist.
-
-    Args:
-        playlist_id: Playlist ID to add tracks to
-        track_ids: List of track IDs to add
-
-    Returns:
-        Confirmation message
-    """
-    try:
-        client = get_client()
-        result = client.add_tracks_to_playlist(playlist_id, track_ids)
-        return f"✅ {result['message']}"
-    except TidalAuthenticationError:
-        return "❌ Not authenticated. Please use tidal_login() first."
-    except Exception as e:
-        logger.exception("Error adding tracks to playlist")
-        return f"❌ Error: {str(e)}"
+@mcp.tool(annotations=READ)
+async def get_track(track_id: TidalId) -> str:
+    """Get details of a TIDAL track by ID."""
+    t = await _call(get_client().get_track, track_id)
+    return (
+        f"{t['title']}\n   Artist: {t['artist']}\n   Album: {t['album']}\n"
+        f"   Duration: {_duration(t['duration'])}\n"
+        f"   Track #: {t.get('track_number') or 'N/A'}\n"
+        f"   Explicit: {'Yes' if t['explicit'] else 'No'}\n"
+        f"   URL: {t['url']}\n   ID: {t['id']}"
+    )
 
 
-@mcp.tool()
-def remove_tracks_from_playlist(playlist_id: str, track_indices: list[int]) -> str:
-    """Remove tracks from an existing playlist.
-
-    Args:
-        playlist_id: Playlist ID to remove tracks from
-        track_indices: List of track positions to remove (1-based, as shown in get_playlist_tracks)
-
-    Returns:
-        Confirmation message
-    """
-    try:
-        client = get_client()
-        result = client.remove_tracks_from_playlist(playlist_id, track_indices)
-        return f"✅ {result['message']}"
-    except TidalAuthenticationError:
-        return "❌ Not authenticated. Please use tidal_login() first."
-    except Exception as e:
-        logger.exception("Error removing tracks from playlist")
-        return f"❌ Error: {str(e)}"
+@mcp.tool(annotations=READ)
+async def get_album(album_id: TidalId) -> str:
+    """Get details of a TIDAL album by ID."""
+    a = await _call(get_client().get_album, album_id)
+    return (
+        f"{a['title']}\n   Artist: {a['artist']}\n   Tracks: {a['num_tracks']}\n"
+        f"   Release: {a.get('release_date') or 'N/A'}\n   URL: {a['url']}\n   ID: {a['id']}"
+    )
 
 
-@mcp.tool()
-def delete_playlist(playlist_id: str) -> str:
-    """Delete a playlist from the user's account.
-
-    Args:
-        playlist_id: Playlist ID to delete
-
-    Returns:
-        Confirmation message
-    """
-    try:
-        client = get_client()
-        result = client.delete_playlist(playlist_id)
-        return f"✅ {result['message']}"
-    except TidalAuthenticationError:
-        return "❌ Not authenticated. Please use tidal_login() first."
-    except Exception as e:
-        logger.exception("Error deleting playlist")
-        return f"❌ Error: {str(e)}"
+@mcp.tool(annotations=READ)
+async def get_artist(artist_id: TidalId) -> str:
+    """Get details of a TIDAL artist by ID."""
+    a = await _call(get_client().get_artist, artist_id)
+    return f"{a['name']}\n   URL: {a['url']}\n   ID: {a['id']}"
 
 
-def serve(transport: str = "stdio", host: str = "0.0.0.0", port: int = 8000):
-    """Serve the MCP server.
-    
-    Args:
-        transport: "stdio", "sse", or "streamable-http" (default: stdio)
-        host: Host to bind (default: 0.0.0.0)
-        port: Port to bind (default: 8000)
-    """
-    if transport in ("sse", "streamable-http"):
-        logger.info(f"Starting MCP server in {transport.upper()} mode on {host}:{port}")
-        mcp.run(transport=transport, host=host, port=port)
+@mcp.tool(annotations=READ)
+async def get_favorite_tracks(
+    limit: Annotated[int, Field(ge=1, le=200, description="Max tracks")] = 20,
+) -> str:
+    """List the user's favorite tracks."""
+    tracks = await _call(get_client().get_favorite_tracks, limit)
+    return _track_list(tracks, f"Favorite tracks ({len(tracks)}):", "No favorite tracks.")
+
+
+@mcp.tool(annotations=READ)
+async def get_track_recommendations(
+    track_id: TidalId,
+    limit: Annotated[int, Field(ge=1, le=100, description="Max recommendations")] = 20,
+) -> str:
+    """Get tracks similar to a given track (TIDAL track radio)."""
+    tracks = await _call(get_client().get_track_recommendations, track_id, limit)
+    return _track_list(
+        tracks,
+        f"Recommendations for track {track_id} ({len(tracks)}):",
+        f"No recommendations for track {track_id}.",
+    )
+
+
+# -- playlists ----------------------------------------------------------------
+
+
+@mcp.tool(annotations=READ)
+async def get_user_playlists() -> str:
+    """List the user's playlists, most recently updated first."""
+    playlists = await _call(get_client().get_user_playlists)
+    if not playlists:
+        return "No playlists."
+    blocks = [
+        f"{p['title']} ({p['num_tracks']} tracks)\n"
+        f"   Description: {p['description'] or '-'}\n"
+        f"   Last updated: {p['last_updated'] or 'N/A'}\n   URL: {p['url']}\n   ID: {p['id']}"
+        for p in playlists
+    ]
+    return _truncate(blocks, f"Playlists ({len(playlists)}):")
+
+
+@mcp.tool(annotations=READ)
+async def get_playlist_tracks(
+    playlist_id: TidalId,
+    limit: Annotated[int, Field(ge=1, le=1000, description="Max tracks")] = 100,
+) -> str:
+    """List tracks of a playlist. Positions (1-based) are used by remove_tracks_from_playlist."""
+    tracks = await _call(get_client().get_playlist_tracks, playlist_id, limit)
+    return _track_list(
+        tracks, f"Playlist tracks ({len(tracks)}):", f"Playlist {playlist_id} is empty."
+    )
+
+
+@mcp.tool(annotations=WRITE)
+async def create_playlist(
+    title: Annotated[str, Field(min_length=1, max_length=200)],
+    description: Annotated[str, Field(max_length=1000)] = "",
+    track_ids: Annotated[
+        list[Annotated[str, Field(pattern=r"^\d+$")]] | None,
+        Field(max_length=500, description="Optional numeric track IDs to add"),
+    ] = None,
+) -> str:
+    """Create a new playlist in the user's account (not idempotent)."""
+    p = await _call(get_client().create_playlist, title, description, track_ids or [])
+    return (
+        f"Playlist created: {p['title']} ({p['num_tracks']} tracks)\n"
+        f"   URL: {p['url']}\n   ID: {p['id']}"
+    )
+
+
+@mcp.tool(annotations=WRITE)
+async def add_tracks_to_playlist(playlist_id: TidalId, track_ids: TrackIds) -> str:
+    """Append tracks to an existing playlist."""
+    r = await _call(get_client().add_tracks_to_playlist, playlist_id, track_ids)
+    return f"Added {r['tracks_added']} track(s) to playlist {playlist_id}."
+
+
+@mcp.tool(annotations=DESTRUCTIVE)
+async def remove_tracks_from_playlist(
+    playlist_id: TidalId,
+    track_indices: Annotated[
+        list[Annotated[int, Field(ge=1)]],
+        Field(
+            min_length=1,
+            max_length=500,
+            description="1-based positions as shown by get_playlist_tracks",
+        ),
+    ],
+) -> str:
+    """Remove tracks from a playlist by position."""
+    r = await _call(get_client().remove_tracks_from_playlist, playlist_id, track_indices)
+    return f"Removed {r['tracks_removed']} track(s) from playlist {playlist_id}."
+
+
+@mcp.tool(annotations=DESTRUCTIVE)
+async def delete_playlist(playlist_id: TidalId) -> str:
+    """Permanently delete a playlist from the user's account."""
+    await _call(get_client().delete_playlist, playlist_id)
+    return f"Playlist {playlist_id} deleted."
+
+
+# -- entry points -------------------------------------------------------------
+
+
+def serve(transport: str = "stdio", host: str = "0.0.0.0", port: int = 8000) -> None:
+    """Run the server with the given transport (stdio, sse or streamable-http)."""
+    if transport == "streamable-http":
+        logger.info("Starting MCP server (streamable HTTP, stateless) on %s:%s/mcp", host, port)
+        mcp.run(transport="streamable-http", host=host, port=port, stateless_http=True)
+    elif transport == "sse":
+        logger.info("Starting MCP server (SSE) on %s:%s/sse", host, port)
+        mcp.run(transport="sse", host=host, port=port)
     else:
-        logger.info("Starting MCP server in stdio mode")
         mcp.run()
 
 
-def main():
-    """Entry point for mcp-tidal command (stdio mode)."""
-    serve(transport="stdio")
+def _host_port() -> tuple[str, int]:
+    return os.getenv("MCP_HOST", "0.0.0.0"), int(os.getenv("MCP_PORT", "8000"))
 
 
-def main_sse():
-    """Entry point for mcp-tidal-sse command (SSE mode on /sse)."""
-    import os
-    host = os.getenv("MCP_HOST", "0.0.0.0")
-    port = int(os.getenv("MCP_PORT", "8000"))
-    serve(transport="sse", host=host, port=port)
+def main() -> None:
+    """mcp-tidal: stdio transport."""
+    serve("stdio")
 
 
-def main_http():
-    """Entry point for mcp-tidal-http command (HTTP mode on /mcp)."""
-    serve(transport="streamable-http", host="0.0.0.0", port=8000)
+def main_sse() -> None:
+    """mcp-tidal-sse: SSE transport on /sse."""
+    serve("sse", *_host_port())
 
+
+def main_http() -> None:
+    """mcp-tidal-http: stateless streamable HTTP on /mcp."""
+    serve("streamable-http", *_host_port())
