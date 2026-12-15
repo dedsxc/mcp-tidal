@@ -2,6 +2,6 @@
 
 __version__ = "0.1.0"
 
-from .server import serve
+from .server import serve  # noqa: E402
 
 __all__ = ["serve"]

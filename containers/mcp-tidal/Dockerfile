@@ -1,23 +1,27 @@
-# Use Python slim image for smaller size
-FROM python:3.12-alpine3.17@sha256:fc34b07ec97a4f288bc17083d288374a803dd59800399c76b977016c9fe5b8f2
+FROM python:3.13-alpine@sha256:9ef1a599f863231c3d91e941389bfdc4a2d6070557243d54df1a4e57015b960e
 
-# Set working directory
-WORKDIR /app
-
-# Set environment variables
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     PIP_NO_CACHE_DIR=1 \
-    PIP_DISABLE_PIP_VERSION_CHECK=1
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    MCP_HOST=0.0.0.0 \
+    MCP_PORT=8000 \
+    TIDAL_DATA_DIR=/data
 
-# Copy project files
+WORKDIR /app
 COPY pyproject.toml README.md ./
 COPY src/ ./src/
+RUN pip install --no-cache-dir . \
+    && rm -rf /app/src \
+    && addgroup -S -g 10001 app \
+    && adduser -S -D -H -u 10001 -G app app \
+    && mkdir -p /data \
+    && chown app:app /data \
+    && chmod 700 /data
 
-# Install dependencies
-RUN pip install --no-cache-dir .
-
-# Expose HTTP/SSE port
+# Mount a persistent volume here to keep the TIDAL session across restarts.
+VOLUME ["/data"]
+USER 10001:10001
 EXPOSE 8000
 
 CMD ["mcp-tidal-http"]
